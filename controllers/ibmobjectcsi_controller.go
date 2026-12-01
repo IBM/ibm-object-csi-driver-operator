@@ -880,9 +880,8 @@ func (r *IBMObjectCSIReconciler) generateCleanupDaemonSet(instance *crutils.IBMO
 	privileged := true
 	runAsUserZero := int64(0)
 
-	// Build cleanup image string: e.g. icr.io/ibm/ibm-object-csi-driver-cleanup:v1.0.33
-	cleanupRepo := strings.Replace(instance.Spec.Node.Repository, "ibm-object-csi-driver", "ibm-object-csi-driver-cleanup", 1)
-	cleanupImage := fmt.Sprintf("%s:%s", cleanupRepo, instance.Spec.Node.Tag)
+	cleanupImage := instance.GetCSICleanupImage()
+	pauseImage := instance.GetPauseImage()
 
 	// Labels must include the CommonCSIResourceLabels: the manager cache only watches objects
 	// carrying the part-of label, so without it the DaemonSet is invisible to r.Get.
@@ -940,7 +939,7 @@ func (r *IBMObjectCSIReconciler) generateCleanupDaemonSet(instance *crutils.IBMO
 					Containers: []corev1.Container{
 						{
 							Name:            "pause",
-							Image:           "icr.io/armada-master/pause:3.10.2",
+							Image:           pauseImage,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 						},
 					},
