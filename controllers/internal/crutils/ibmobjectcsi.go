@@ -128,3 +128,26 @@ func (c *IBMObjectCSI) GetCSIControllerResourceRequests() *objectdriverv1alpha1.
 func (c *IBMObjectCSI) GetCSINodeResourceRequests() *objectdriverv1alpha1.ResourcesSpec {
 	return &c.Spec.Node.Resources
 }
+
+// GetCSICleanupImage returns the cleanup image derived from the Node image
+func (c *IBMObjectCSI) GetCSICleanupImage() string {
+	cleanupRepo := strings.Replace(c.Spec.Node.Repository, "ibm-object-csi-driver", "ibm-object-csi-driver-cleanup", 1)
+	if c.Spec.Node.Tag == "" {
+		return cleanupRepo
+	}
+	return fmt.Sprintf("%s:%s", cleanupRepo, c.Spec.Node.Tag)
+}
+
+// GetPauseImage returns the pause image from sidecars if specified (name: "pause"),
+// or falls back to the public upstream pause image.
+func (c *IBMObjectCSI) GetPauseImage() string {
+	for _, sidecar := range c.Spec.Sidecars {
+		if sidecar.Name == "pause" {
+			if sidecar.Tag == "" {
+				return sidecar.Repository
+			}
+			return fmt.Sprintf("%s:%s", sidecar.Repository, sidecar.Tag)
+		}
+	}
+	return "registry.k8s.io/pause:3.10"
+}
