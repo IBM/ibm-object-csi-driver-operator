@@ -1,6 +1,6 @@
 module github.com/IBM/ibm-object-csi-driver-operator
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/evanphx/json-patch/v5 v5.9.11
