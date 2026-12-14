@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 
 	"github.com/IBM/ibm-object-csi-driver-operator/controllers/constants"
@@ -30,6 +31,7 @@ import (
 // ControllerHelper ...
 type ControllerHelper struct {
 	client.Client
+	APIReader        client.Reader
 	Log              logr.Logger
 	Region           string
 	CosEP            string // Regional COS Endpoint
@@ -39,10 +41,11 @@ type ControllerHelper struct {
 }
 
 // NewControllerHelper ...
-func NewControllerHelper(client client.Client, logger logr.Logger) *ControllerHelper {
+func NewControllerHelper(c client.Client, apiReader client.Reader, logger logr.Logger) *ControllerHelper {
 	return &ControllerHelper{
-		Client: client,
-		Log:    logger,
+		Client:    c,
+		APIReader: apiReader,
+		Log:       logger,
 	}
 }
 
@@ -140,7 +143,7 @@ func (ch *ControllerHelper) ReconcileStorageClasses(storageclasses []*storagev1.
 
 func (ch *ControllerHelper) getClusterRoleBinding(crb *rbacv1.ClusterRoleBinding) (*rbacv1.ClusterRoleBinding, error) {
 	found := &rbacv1.ClusterRoleBinding{}
-	err := ch.Get(context.TODO(), types.NamespacedName{
+	err := ch.APIReader.Get(context.TODO(), types.NamespacedName{
 		Name:      crb.Name,
 		Namespace: crb.Namespace,
 	}, found)
@@ -191,6 +194,10 @@ func (ch *ControllerHelper) ReconcileClusterRole(clusterRoles []*rbacv1.ClusterR
 			logger.Error(err, "Failed to get ClusterRole", "Name", cr.GetName())
 			return err
 		} else {
+			if reflect.DeepEqual(k8sCR.Rules, cr.Rules) {
+				logger.Info("Skip reconcile: ClusterRole already exists and rules are up to date", "Name", k8sCR.GetName())
+				continue
+			}
 			patch := client.MergeFrom(k8sCR.DeepCopy())
 			k8sCR.Rules = cr.Rules
 			err = ch.Patch(context.TODO(), k8sCR, patch)
@@ -198,6 +205,7 @@ func (ch *ControllerHelper) ReconcileClusterRole(clusterRoles []*rbacv1.ClusterR
 				logger.Error(err, "Failed to patch ClusterRole", "Name", k8sCR.GetName())
 				return err
 			}
+			logger.Info("Patched ClusterRole with updated rules", "Name", k8sCR.GetName())
 		}
 	}
 	return nil
@@ -205,11 +213,190 @@ func (ch *ControllerHelper) ReconcileClusterRole(clusterRoles []*rbacv1.ClusterR
 
 func (ch *ControllerHelper) getClusterRole(cr *rbacv1.ClusterRole) (*rbacv1.ClusterRole, error) {
 	found := &rbacv1.ClusterRole{}
-	err := ch.Get(context.TODO(), types.NamespacedName{
+	err := ch.APIReader.Get(context.TODO(), types.NamespacedName{
 		Name:      cr.GetName(),
 		Namespace: cr.GetNamespace(),
 	}, found)
 	return found, err
+}
+
+// ReconcileRole reconciles a namespaced Role: creates it if absent, patches rules if it exists.
+func (ch *ControllerHelper) ReconcileRole(roles []*rbacv1.Role) error {
+	logger := ch.Log.WithValues("Resource Type", "Role")
+	for _, role := range roles {
+		found := &rbacv1.Role{}
+		err := ch.APIReader.Get(context.TODO(), types.NamespacedName{Name: role.GetName(), Namespace: role.GetNamespace()}, found)
+		if err != nil && k8sErr.IsNotFound(err) {
+			logger.Info("Creating a new Role", "Name", role.GetName(), "Namespace", role.GetNamespace())
+			if err = ch.Create(context.TODO(), role); err != nil {
+				return err
+			}
+		} else if err != nil {
+			logger.Error(err, "Failed to get Role", "Name", role.GetName())
+			return err
+		} else {
+			if reflect.DeepEqual(found.Rules, role.Rules) {
+				logger.Info("Skip reconcile: Role already exists and rules are up to date", "Name", found.GetName(), "Namespace", found.GetNamespace())
+				continue
+			}
+			patch := client.MergeFrom(found.DeepCopy())
+			found.Rules = role.Rules
+			if err = ch.Patch(context.TODO(), found, patch); err != nil {
+				logger.Error(err, "Failed to patch Role", "Name", found.GetName())
+				return err
+			}
+			logger.Info("Patched Role with updated rules", "Name", found.GetName(), "Namespace", found.GetNamespace())
+		}
+	}
+	return nil
+}
+
+// DeleteRole deletes a namespaced Role if it exists.
+func (ch *ControllerHelper) DeleteRole(roles []*rbacv1.Role) error {
+	logger := ch.Log.WithName("DeleteRole")
+	for _, role := range roles {
+		found := &rbacv1.Role{}
+		err := ch.APIReader.Get(context.TODO(), types.NamespacedName{Name: role.GetName(), Namespace: role.GetNamespace()}, found)
+		if err != nil && k8sErr.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			logger.Error(err, "failed to get Role", "Name", role.GetName())
+			return err
+		}
+		logger.Info("deleting Role", "Name", role.GetName(), "Namespace", role.GetNamespace())
+		if err = ch.Delete(context.TODO(), found); err != nil {
+			logger.Error(err, "failed to delete Role", "Name", role.GetName())
+			return err
+		}
+	}
+	return nil
+}
+
+// ReconcileRoleBinding reconciles a namespaced RoleBinding: creates it if absent.
+func (ch *ControllerHelper) ReconcileRoleBinding(roleBindings []*rbacv1.RoleBinding) error {
+	logger := ch.Log.WithValues("Resource Type", "RoleBinding")
+	for _, rb := range roleBindings {
+		found := &rbacv1.RoleBinding{}
+		err := ch.APIReader.Get(context.TODO(), types.NamespacedName{Name: rb.GetName(), Namespace: rb.GetNamespace()}, found)
+		if err != nil && k8sErr.IsNotFound(err) {
+			logger.Info("Creating a new RoleBinding", "Name", rb.GetName(), "Namespace", rb.GetNamespace())
+			if err = ch.Create(context.TODO(), rb); err != nil {
+				return err
+			}
+		} else if err != nil {
+			logger.Error(err, "Failed to get RoleBinding", "Name", rb.GetName())
+			return err
+		} else {
+			logger.Info("Skip reconcile: RoleBinding already exists", "Name", rb.GetName())
+		}
+	}
+	return nil
+}
+
+// DeleteRoleBinding deletes a namespaced RoleBinding if it exists.
+func (ch *ControllerHelper) DeleteRoleBinding(roleBindings []*rbacv1.RoleBinding) error {
+	logger := ch.Log.WithName("DeleteRoleBinding")
+	for _, rb := range roleBindings {
+		found := &rbacv1.RoleBinding{}
+		err := ch.APIReader.Get(context.TODO(), types.NamespacedName{Name: rb.GetName(), Namespace: rb.GetNamespace()}, found)
+		if err != nil && k8sErr.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			logger.Error(err, "failed to get RoleBinding", "Name", rb.GetName())
+			return err
+		}
+		logger.Info("deleting RoleBinding", "Name", rb.GetName(), "Namespace", rb.GetNamespace())
+		if err = ch.Delete(context.TODO(), found); err != nil {
+			logger.Error(err, "failed to delete RoleBinding", "Name", rb.GetName())
+			return err
+		}
+	}
+	return nil
+}
+
+// SetNamespaceOwnerReference adds the operator namespace as an owner of each given RBAC object that
+// has addonmanager.kubernetes.io/mode: "". Objects that have a different mode or are already owned by
+// the namespace are skipped. An object that is not found is returned as an error, so that the reconcile
+// is retried until all the objects exist and have the ownerReference. All targets are attempted and the
+// errors are joined, so that one failing object does not leave the others without an owner.
+// Objects are read with APIReader because the operator is only allowed to get/patch them by name.
+func (ch *ControllerHelper) SetNamespaceOwnerReference(ctx context.Context, targets []constants.RBACTarget) error {
+	logger := ch.Log.WithName("SetNamespaceOwnerReference")
+
+	ns := &corev1.Namespace{}
+	if err := ch.APIReader.Get(ctx, types.NamespacedName{Name: constants.CSIOperatorNamespace}, ns); err != nil {
+		logger.Error(err, "Failed to get Namespace", "Name", constants.CSIOperatorNamespace)
+		return err
+	}
+	ownerRef := metav1.OwnerReference{
+		APIVersion:         "v1",
+		Kind:               "Namespace",
+		Name:               ns.Name,
+		UID:                ns.UID,
+		BlockOwnerDeletion: util.False(),
+		Controller:         util.False(),
+	}
+
+	var errs []error
+	for _, target := range targets {
+		if err := ch.setOwnerReference(ctx, target, ownerRef); err != nil {
+			logger.Error(err, "Failed to set ownerReference", "Kind", target.Kind, "Name", target.Name, "Namespace", target.Namespace)
+			errs = append(errs, fmt.Errorf("%s %s/%s: %w", target.Kind, target.Namespace, target.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (ch *ControllerHelper) setOwnerReference(ctx context.Context, target constants.RBACTarget, ownerRef metav1.OwnerReference) error {
+	logger := ch.Log.WithName("setOwnerReference").WithValues("Kind", target.Kind, "Name", target.Name, "Namespace", target.Namespace)
+
+	var obj client.Object
+	switch target.Kind {
+	case constants.KindClusterRole:
+		obj = &rbacv1.ClusterRole{}
+	case constants.KindClusterRoleBinding:
+		obj = &rbacv1.ClusterRoleBinding{}
+	case constants.KindRole:
+		obj = &rbacv1.Role{}
+	case constants.KindRoleBinding:
+		obj = &rbacv1.RoleBinding{}
+	default:
+		return fmt.Errorf("unsupported kind %q", target.Kind)
+	}
+
+	err := ch.APIReader.Get(ctx, types.NamespacedName{Name: target.Name, Namespace: target.Namespace}, obj)
+	if k8sErr.IsNotFound(err) {
+		// Return the error so that the reconcile is retried until the object exists and gets the ownerReference.
+		logger.Info("ownerReference not set: object not found yet, will retry")
+		return err
+	} else if err != nil {
+		return err
+	}
+
+	mode, ok := obj.GetLabels()[constants.AddonManagerModeLabel]
+	if !ok {
+		logger.Info("Skip ownerReference: addon manager mode label is missing")
+		return nil
+	}
+	if mode != "" {
+		logger.Info("Skip ownerReference: addon manager mode label is not empty", "mode", mode)
+		return nil
+	}
+
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind == ownerRef.Kind && ref.UID == ownerRef.UID {
+			logger.Info("Skip ownerReference: already set")
+			return nil
+		}
+	}
+
+	patch := client.MergeFrom(obj.DeepCopyObject().(client.Object))
+	obj.SetOwnerReferences(append(obj.GetOwnerReferences(), ownerRef))
+	if err := ch.Patch(ctx, obj, patch); err != nil {
+		return err
+	}
+	logger.Info("Setting namespace ownerReference completed")
+	return nil
 }
 
 // AddFinalizerIfNotPresent ...

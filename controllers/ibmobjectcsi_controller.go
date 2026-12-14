@@ -36,6 +36,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -58,6 +59,7 @@ var csiLog = logf.Log.WithName("ibmobjectcsi_controller")
 // IBMObjectCSIReconciler reconciles a IBMObjectCSI object
 type IBMObjectCSIReconciler struct {
 	client.Client
+	APIReader        client.Reader
 	Scheme           *runtime.Scheme
 	Recorder         record.EventRecorder
 	ControllerHelper *common.ControllerHelper
@@ -66,8 +68,8 @@ type IBMObjectCSIReconciler struct {
 //+kubebuilder:rbac:groups=objectdriver.csi.ibm.com,resources=ibmobjectcsis,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=objectdriver.csi.ibm.com,resources=ibmobjectcsis/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=objectdriver.csi.ibm.com,resources=ibmobjectcsis/finalizers,verbs=update
-//+kubebuilder:rbac:groups="",resources=pods,verbs=get;delete;list;watch
-//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;delete;list;watch;update
+//+kubebuilder:rbac:groups="",resources=pods,verbs=delete;list
+//+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims/status,verbs=get;update;patch
@@ -77,17 +79,21 @@ type IBMObjectCSIReconciler struct {
 //+kubebuilder:rbac:groups="",resources=events,verbs=*
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=deployments;daemonsets;statefulsets,verbs=get;list;watch;update;create;delete
-//+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=create;delete;get;watch;list
-//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=create;delete;get;watch;list;update;patch
+//+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=create;get;list;watch
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=create;delete;get;patch
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings,verbs=create;delete;get
 //+kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resourceNames=ibm-object-csi-operator,resources=deployments/finalizers,verbs=update
-//+kubebuilder:rbac:groups=storage.k8s.io,resources=csidrivers,verbs=create;delete;get;watch;list
+//+kubebuilder:rbac:groups=storage.k8s.io,resources=csidrivers,verbs=create;delete;get
 //+kubebuilder:rbac:groups=storage.k8s.io,resources=csinodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups=security.openshift.io,resourceNames=anyuid;privileged,resources=securitycontextconstraints,verbs=use
-//+kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=create;list;watch;delete
 //+kubebuilder:rbac:groups=objectdriver.csi.ibm.com,resources=*,verbs=*
 //+kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=create;get;list;watch;delete;update;patch
 //+kubebuilder:rbac:groups=config.openshift.io,resources=infrastructures,verbs=get;list
+//+kubebuilder:rbac:groups="",resourceNames=ibm-object-csi-operator,resources=namespaces,verbs=get
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resourceNames=ibm-object-csi-operator-manager-rolebinding,resources=clusterrolebindings,verbs=get;patch;delete
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resourceNames=leader-election-role;ibm-object-csi-operator-role;ibm-object-csi-operator-kube-system-cm-role,resources=roles,verbs=get;patch;delete
+//+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resourceNames=leader-election-rolebinding;ibm-object-csi-operator-rolebinding;ibm-object-csi-operator-kube-system-cm-rolebinding,resources=rolebindings,verbs=get;patch;delete
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -136,13 +142,20 @@ func (r *IBMObjectCSIReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	r.ControllerHelper.S3Provider = s3Provider
 	r.ControllerHelper.S3ProviderRegion = instance.Spec.S3ProviderRegion
 
+	sccSupported, err := r.isSCCSupported()
+	if err != nil {
+		reqLogger.Error(err, "Failed to detect SCC support")
+		return reconcile.Result{}, err
+	}
+	reqLogger.Info("SCC support detected", "sccSupported", sccSupported)
+
 	// If the deletion timestamp is set, perform cleanup operations and remove a finalizer before returning from the reconciliation process.
 	if !instance.GetDeletionTimestamp().IsZero() {
-		if err := r.deleteClusterRoleBindings(instance); err != nil {
+		if err := r.deleteClusterRoleBindings(instance, sccSupported); err != nil {
 			return reconcile.Result{}, err
 		}
 
-		if err := r.deleteClusterRoles(instance); err != nil {
+		if err := r.deleteClusterRoles(instance, sccSupported); err != nil {
 			return reconcile.Result{}, err
 		}
 
@@ -187,12 +200,26 @@ func (r *IBMObjectCSIReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return reconcile.Result{}, nil
 	}
 
+	// Make the operator namespace the owner of the addon-manager "mode: \"\"" RBAC objects,
+	// so that they get garbage collected once the namespace is cleaned up.
+	// This is independent of the CSI driver resources, so do it before reconciling them.
+	if err := r.ControllerHelper.SetNamespaceOwnerReference(ctx, constants.NamespaceOwnedRBACObjects); err != nil {
+		return reconcile.Result{}, err
+	}
+
 	// create the resources if not exist
 	for _, rec := range []reconciler{
 		r.reconcileCSIDriver,
 		r.reconcileServiceAccount,
-		r.reconcileClusterRole,
-		r.reconcileClusterRoleBinding,
+		func(instance *crutils.IBMObjectCSI) error {
+			return r.reconcileClusterRole(instance, sccSupported)
+		},
+		func(instance *crutils.IBMObjectCSI) error {
+			return r.reconcileClusterRoleBinding(instance, sccSupported)
+		},
+		func(instance *crutils.IBMObjectCSI) error {
+			return r.cleanupControllerSCC(instance, sccSupported)
+		},
 	} {
 		if err = rec(instance); err != nil {
 			return reconcile.Result{}, err
@@ -200,12 +227,12 @@ func (r *IBMObjectCSIReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// sync the resources which change over time
-	csiControllerSyncer := clustersyncer.NewCSIControllerSyncer(r.Client, instance)
+	csiControllerSyncer := clustersyncer.NewCSIControllerSyncer(r.Client, instance, r.ControllerHelper.IaaSProvider)
 	if err := syncer.Sync(ctx, csiControllerSyncer, r.Recorder); err != nil {
 		return reconcile.Result{}, err
 	}
 
-	csiNodeSyncer := clustersyncer.NewCSINodeSyncer(r.Client, instance)
+	csiNodeSyncer := clustersyncer.NewCSINodeSyncer(r.Client, instance, r.ControllerHelper.IaaSProvider)
 	if err := syncer.Sync(ctx, csiNodeSyncer, r.Recorder); err != nil {
 		return reconcile.Result{}, err
 	}
@@ -328,7 +355,7 @@ func (r *IBMObjectCSIReconciler) restartControllerPodfromDeployment(logger logr.
 func (r *IBMObjectCSIReconciler) getControllerPod(controllerDeployment *appsv1.Deployment) (*corev1.Pod, error) {
 	var listOptions = &client.ListOptions{Namespace: controllerDeployment.Namespace}
 	podsList := &corev1.PodList{}
-	err := r.List(context.TODO(), podsList, listOptions)
+	err := r.APIReader.List(context.TODO(), podsList, listOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -389,8 +416,8 @@ func (r *IBMObjectCSIReconciler) getControllerDeployment(instance *crutils.IBMOb
 	return controllerDeployment, err
 }
 
-func (r *IBMObjectCSIReconciler) reconcileClusterRoleBinding(instance *crutils.IBMObjectCSI) error {
-	clusterRoleBindings := r.getClusterRoleBindings(instance)
+func (r *IBMObjectCSIReconciler) reconcileClusterRoleBinding(instance *crutils.IBMObjectCSI, sccSupported bool) error {
+	clusterRoleBindings := r.getClusterRoleBindings(instance, sccSupported)
 	return r.ControllerHelper.ReconcileClusterRoleBinding(clusterRoleBindings)
 }
 
@@ -403,8 +430,8 @@ func (r *IBMObjectCSIReconciler) reconcileStorageClasses(instance *crutils.IBMOb
 	return r.ControllerHelper.ReconcileStorageClasses(storageClasses)
 }
 
-func (r *IBMObjectCSIReconciler) reconcileClusterRole(instance *crutils.IBMObjectCSI) error {
-	clusterRoles := r.getClusterRoles(instance)
+func (r *IBMObjectCSIReconciler) reconcileClusterRole(instance *crutils.IBMObjectCSI, sccSupported bool) error {
+	clusterRoles := r.getClusterRoles(instance, sccSupported)
 	return r.ControllerHelper.ReconcileClusterRole(clusterRoles)
 }
 
@@ -503,7 +530,7 @@ func (r *IBMObjectCSIReconciler) reconcileCSIDriver(instance *crutils.IBMObjectC
 
 	cd := instance.GenerateCSIDriver()
 	found := &storagev1.CSIDriver{}
-	err := r.Get(context.TODO(), types.NamespacedName{Name: cd.Name, Namespace: ""}, found)
+	err := r.APIReader.Get(context.TODO(), types.NamespacedName{Name: cd.Name, Namespace: ""}, found)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			logger.Info("Creating a new CSIDriver", "Name", cd.GetName())
@@ -526,7 +553,7 @@ func (r *IBMObjectCSIReconciler) deleteCSIDriver(instance *crutils.IBMObjectCSI)
 
 	csiDriver := instance.GenerateCSIDriver()
 	found := &storagev1.CSIDriver{}
-	err := r.Get(context.TODO(), types.NamespacedName{
+	err := r.APIReader.Get(context.TODO(), types.NamespacedName{
 		Name:      csiDriver.Name,
 		Namespace: csiDriver.Namespace,
 	}, found)
@@ -545,8 +572,8 @@ func (r *IBMObjectCSIReconciler) deleteCSIDriver(instance *crutils.IBMObjectCSI)
 	return nil
 }
 
-func (r *IBMObjectCSIReconciler) deleteClusterRoleBindings(instance *crutils.IBMObjectCSI) error {
-	clusterRoleBindings := r.getClusterRoleBindings(instance)
+func (r *IBMObjectCSIReconciler) deleteClusterRoleBindings(instance *crutils.IBMObjectCSI, sccSupported bool) error {
+	clusterRoleBindings := r.getClusterRoleBindings(instance, sccSupported)
 	return r.ControllerHelper.DeleteClusterRoleBindings(clusterRoleBindings)
 }
 
@@ -555,16 +582,15 @@ func (r *IBMObjectCSIReconciler) deleteStorageClasses(instance *crutils.IBMObjec
 	return r.ControllerHelper.DeleteStorageClasses(storageClasses)
 }
 
-func (r *IBMObjectCSIReconciler) getClusterRoleBindings(instance *crutils.IBMObjectCSI) []*rbacv1.ClusterRoleBinding {
-	externalProvisioner := instance.GenerateExternalProvisionerClusterRoleBinding()
-	controllerSCC := instance.GenerateSCCForControllerClusterRoleBinding()
-	nodeSCC := instance.GenerateSCCForNodeClusterRoleBinding()
-
-	return []*rbacv1.ClusterRoleBinding{
-		externalProvisioner,
-		controllerSCC,
-		nodeSCC,
+func (r *IBMObjectCSIReconciler) getClusterRoleBindings(instance *crutils.IBMObjectCSI, sccSupported bool) []*rbacv1.ClusterRoleBinding {
+	bindings := []*rbacv1.ClusterRoleBinding{
+		instance.GenerateExternalProvisionerClusterRoleBinding(),
+		instance.GenerateSCCForNodeClusterRoleBinding(),
 	}
+	if sccSupported {
+		bindings = append(bindings, instance.GenerateSCCForControllerClusterRoleBinding())
+	}
+	return bindings
 }
 
 func (r *IBMObjectCSIReconciler) getStorageClasses(instance *crutils.IBMObjectCSI) []*storagev1.StorageClass {
@@ -647,21 +673,56 @@ func (r *IBMObjectCSIReconciler) getStorageClasses(instance *crutils.IBMObjectCS
 	return k8sSCs
 }
 
-func (r *IBMObjectCSIReconciler) deleteClusterRoles(instance *crutils.IBMObjectCSI) error {
-	clusterRoles := r.getClusterRoles(instance)
+func (r *IBMObjectCSIReconciler) deleteClusterRoles(instance *crutils.IBMObjectCSI, sccSupported bool) error {
+	clusterRoles := r.getClusterRoles(instance, sccSupported)
 	return r.ControllerHelper.DeleteClusterRoles(clusterRoles)
 }
 
-func (r *IBMObjectCSIReconciler) getClusterRoles(instance *crutils.IBMObjectCSI) []*rbacv1.ClusterRole {
-	externalProvisioner := instance.GenerateExternalProvisionerClusterRole()
-	controllerSCC := instance.GenerateSCCForControllerClusterRole()
-	nodeSCC := instance.GenerateSCCForNodeClusterRole()
-
-	return []*rbacv1.ClusterRole{
-		externalProvisioner,
-		controllerSCC,
-		nodeSCC,
+func (r *IBMObjectCSIReconciler) getClusterRoles(instance *crutils.IBMObjectCSI, sccSupported bool) []*rbacv1.ClusterRole {
+	roles := []*rbacv1.ClusterRole{
+		instance.GenerateExternalProvisionerClusterRole(),
+		instance.GenerateSCCForNodeClusterRole(sccSupported),
 	}
+	if sccSupported {
+		roles = append(roles, instance.GenerateSCCForControllerClusterRole())
+	}
+	return roles
+}
+
+// cleanupControllerSCC deletes the controller SCC ClusterRoleBinding and ClusterRole
+// on clusters without SCC support (IKS).
+//
+// Why this is needed: older operator versions created these resources on every cluster.
+// Without this cleanup, existing IKS clusters would keep the stale controller-scc role
+// and binding after upgrading.
+func (r *IBMObjectCSIReconciler) cleanupControllerSCC(instance *crutils.IBMObjectCSI, sccSupported bool) error {
+	if sccSupported {
+		return nil
+	}
+	if err := r.ControllerHelper.DeleteClusterRoleBindings(
+		[]*rbacv1.ClusterRoleBinding{instance.GenerateSCCForControllerClusterRoleBinding()}); err != nil {
+		return err
+	}
+	return r.ControllerHelper.DeleteClusterRoles(
+		[]*rbacv1.ClusterRole{instance.GenerateSCCForControllerClusterRole()})
+}
+
+// isSCCSupported checks if the security.openshift.io API group is registered in the cluster.
+// Returns true on ROKS/OpenShift clusters where SCC is available, false on IKS.
+// Only a "no match" error means the API is absent (IKS). Any other error (for example an
+// API server timeout) is returned, so the caller does not decide the cluster type by guessing.
+func (r *IBMObjectCSIReconciler) isSCCSupported() (bool, error) {
+	_, err := r.Client.RESTMapper().ResourcesFor(schema.GroupVersionResource{
+		Group:    constants.SecurityOpenshiftAPIGroup,
+		Resource: constants.SecurityContextConstraintsResource,
+	})
+	if err == nil {
+		return true, nil
+	}
+	if meta.IsNoMatchError(err) {
+		return false, nil
+	}
+	return false, err
 }
 
 func checkIfupdateCRFromConfigMapRequired(instance *objectdriverv1alpha1.IBMObjectCSI, cm *corev1.ConfigMap) bool {
